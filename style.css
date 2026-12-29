@@ -526,6 +526,30 @@ kbd {
   background: var(--red);
 }
 
+/* Shown while dragging, at the time a task is stuck to. */
+.guide {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 0;
+  margin-top: -1px;
+  border-top: 2px dashed var(--accent);
+  pointer-events: none;
+  z-index: 7;
+}
+.guide span {
+  position: absolute;
+  right: 8px;
+  top: -9px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
 .slot {
   position: absolute;
   left: 0;

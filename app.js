@@ -6,7 +6,9 @@
   const TODO_KEY = 'day-planner:todos';
   const HOUR_H = 56;            // px per hour
   let PPM = HOUR_H / 60;        // px per minute (rescaled to fit the window on wide screens)
-  const SNAP = 15;              // minutes
+  const SNAP = 15;              // grid for clicking a new task onto the schedule (minutes)
+  const FREE_STEP = 5;          // grid for dragging and resizing when nothing is close enough to stick to
+  const STICK_PX = 7;           // how close (on screen) an edge has to be to stick
   const DAY = 27 * 60;          // the timeline can run until 03:00 the next day
   const CHECK_SVG = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.5l2.5 2.5 4.5-5.5"/></svg>';
 
@@ -15,7 +17,6 @@
   const $ = (sel) => document.querySelector(sel);
   const pad = (n) => String(n).padStart(2, '0');
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-  const snap = (m) => Math.round(m / SNAP) * SNAP;
   const hhmm = (m) => `${pad(Math.floor(m / 60) % 24)}:${pad(m % 60)}`;
   const timeRange = (start, dur) => `${hhmm(start)} – ${hhmm(start + dur)}`;
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -218,7 +219,7 @@
       cluster = []; cols = []; clusterEnd = -1;
     };
     for (const t of items) {
-      const end = t.start + Math.max(t.dur, SNAP);
+      const end = t.start + t.dur;   // tasks that only touch stay in one column
       if (cluster.length && t.start >= clusterEnd) flush();
       let c = cols.findIndex((colEnd) => colEnd <= t.start);
       if (c === -1) { c = cols.length; cols.push(end); } else cols[c] = end;
@@ -257,7 +258,8 @@
     });
   }
 
-  function blockEl(t, pos, vs, now) {
+  // `room` is the time until the following task, so short blocks never cover it.
+  function blockEl(t, pos, vs, now, room) {
     const overdue = !t.done && t.start + t.dur <= now;
     const node = el('div', {
       class: 'block' + sizeClass(t.dur) + (t.done ? ' done' : '') + (overdue ? ' overdue' : ''),
@@ -267,10 +269,11 @@
       checkButton(t),
       el('div', { class: 'b-text' },
         el('span', { class: 'b-title', text: t.title }),
-        el('span', { class: 'b-time', text: timeRange(t.start, t.dur) })),
-      el('div', { class: 'grip' }));
+        el('span', { class: 'b-time', text: timeRange(t.start, t.dur) })));
+    const height = Math.max(t.dur * PPM - 2, Math.min(14, room * PPM - 1));
+    if (height >= 14) node.append(el('div', { class: 'grip' }));
     node.style.top = `${(t.start - vs) * PPM}px`;
-    node.style.height = `${Math.max(t.dur * PPM - 2, 14)}px`;
+    node.style.height = `${height}px`;
     node.style.left = `${(pos.col / pos.n) * 100}%`;
     node.style.width = `calc(${100 / pos.n}% - ${pos.n > 1 ? 3 : 0}px)`;
     return node;
@@ -295,7 +298,11 @@
     pastEl = el('div', { class: 'past' });
     slotEl = el('div', { class: 'slot' });
     nowLine = el('div', { class: 'now' });
-    lane.replaceChildren(pastEl, slotEl, ...items.map((t) => blockEl(t, pos.get(t.id), vs, now)), nowLine);
+    const blocks = items.map((t, i) => {
+      const next = items.slice(i + 1).find((o) => o.start >= t.start + t.dur);
+      return blockEl(t, pos.get(t.id), vs, now, next ? next.start - t.start : Infinity);
+    });
+    lane.replaceChildren(pastEl, slotEl, ...blocks, nowLine);
     positionNow();
   }
 
@@ -336,13 +343,13 @@
 
   // ---------- scheduling ----------
 
+  // First gap that fits, starting exactly now or exactly where the task in the way ends.
   function nextFree(dur) {
-    const from = Math.ceil(Math.max(nowMin(), settings.dayStart * 60) / SNAP) * SNAP;
+    const from = Math.max(nowMin(), settings.dayStart * 60);
     const busy = scheduled();
-    for (let s = from; s + dur <= settings.dayEnd * 60; s += SNAP) {
-      if (!busy.some((b) => s < b.start + b.dur && b.start < s + dur)) return s;
-    }
-    return clamp(from, 0, Math.max(0, DAY - dur));
+    let s = from, hit;
+    while ((hit = busy.find((b) => s < b.start + b.dur && b.start < s + dur))) s = hit.start + hit.dur;
+    return s + dur <= settings.dayEnd * 60 ? s : clamp(from, 0, Math.max(0, DAY - dur));
   }
 
   function place(t) {
@@ -353,6 +360,75 @@
   function revealBlock(id) {
     const node = lane.querySelector(`.block[data-id="${CSS.escape(id)}"]`);
     if (node) node.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+
+  // ---------- sticking ----------
+  // Tasks "click" onto the edges of other tasks and onto the current time.
+
+  const stickRange = () => clamp(Math.round(STICK_PX / PPM), 5, 10);   // minutes
+
+  // The closest point within reach of `value`, if any.
+  function nearest(points, value) {
+    let best = null;
+    for (const p of points) {
+      const off = Math.abs(p.at - value);
+      if (off <= stickRange() && (!best || off < Math.abs(best.at - value))) best = p;
+    }
+    return best;
+  }
+
+  // Start of a dragged task: right after a task or "now", or ending right where one of them
+  // is. `line` is the time the two meet (null when it is not stuck to anything).
+  function stickStart(raw, dur, id, free) {
+    const [vs, ve] = view;
+    const points = [];
+    if (!free) {
+      const now = nowMin();
+      for (const o of scheduled()) {
+        if (o.id === id) continue;
+        points.push({ at: o.start + o.dur, line: o.start + o.dur }, { at: o.start - dur, line: o.start });
+      }
+      points.push({ at: now, line: now }, { at: now - dur, line: now });
+    }
+    const hit = nearest(points.filter((p) => p.at >= vs && p.at <= ve - dur), raw);
+    const at = hit ? hit.at : Math.round(raw / FREE_STEP) * FREE_STEP;
+    return { start: Math.max(vs, Math.min(at, ve - dur)), line: hit ? hit.line : null };
+  }
+
+  // End of a task being resized: the next task's start, or "now".
+  function stickEnd(raw, start, id, free) {
+    const times = free ? [] : [nowMin(), ...scheduled().filter((o) => o.id !== id).map((o) => o.start)];
+    const points = times.filter((t) => t >= start + 5 && t <= view[1]).map((t) => ({ at: t, line: t }));
+    const hit = nearest(points, raw);
+    return { end: hit ? hit.at : Math.round(raw / FREE_STEP) * FREE_STEP, line: hit ? hit.line : null };
+  }
+
+  // Start for a task clicked onto empty space: the quarter hour, unless a task (or "now")
+  // ends around there, or the next task begins so soon that it should end flush with it.
+  function createStart(y, dur) {
+    const at = view[0] + y / PPM;
+    const reach = stickRange();
+    const tasks = scheduled();
+    let start = Math.floor(at / SNAP) * SNAP;
+    const ends = [nowMin(), ...tasks.map((t) => t.start + t.dur)];
+    const before = ends.filter((e) => e >= Math.min(start, at - reach) && e <= at + reach);
+    if (before.length) {
+      start = Math.max(...before);
+    } else {
+      const next = Math.min(...tasks.map((t) => t.start).filter((s) => s > at && s <= start + dur + reach));
+      if (Number.isFinite(next)) {
+        start = Math.max(next - dur, ...ends.filter((e) => e <= at));
+      }
+    }
+    return clamp(Math.round(start), view[0], DAY - SNAP);
+  }
+
+  function showGuide(line) {
+    const guide = drag.guide;
+    guide.hidden = line == null;
+    if (line == null) return;
+    guide.style.top = `${(line - view[0]) * PPM}px`;
+    guide.firstChild.textContent = line === nowMin() ? 'now' : hhmm(line);
   }
 
   // ---------- inline create ----------
@@ -394,7 +470,7 @@
       x: e.clientX, y: e.clientY, startX: e.clientX, startY: e.clientY,
       grab: e.clientY - node.getBoundingClientRect().top,
       start: task.start, dur: task.dur,
-      active: false, over: false, ghost: null, preview: null,
+      active: false, over: false, free: false, ghost: null, preview: null, guide: null,
     };
     window.addEventListener('pointermove', onDragMove);
     window.addEventListener('pointerup', onDragEnd);
@@ -406,6 +482,8 @@
     document.body.classList.add(drag.kind === 'resize' ? 'resizing' : 'dragging');
     drag.node.classList.add('dragging');
     if (slotEl) slotEl.style.display = 'none';
+    drag.guide = el('div', { class: 'guide', hidden: true }, el('span'));
+    lane.append(drag.guide);
     if (drag.kind === 'place') {
       drag.ghost = el('div', { class: 'ghost', text: drag.task.title });
       document.body.append(drag.ghost);
@@ -427,12 +505,15 @@
     const [vs, ve] = view;
     const d = drag;
     if (d.kind === 'move') {
-      d.start = Math.max(vs, Math.min(vs + snap((d.y - rect.top - d.grab) / PPM), ve - d.dur));
+      const stuck = stickStart(vs + (d.y - rect.top - d.grab) / PPM, d.dur, d.task.id, d.free);
+      d.start = stuck.start;
+      showGuide(stuck.line);
       d.node.style.top = `${(d.start - vs) * PPM}px`;
       d.node.querySelector('.b-time').textContent = timeRange(d.start, d.dur);
     } else if (d.kind === 'resize') {
-      const end = vs + Math.round((d.y - rect.top) / PPM / 5) * 5;   // resize in 5-minute steps
-      d.dur = clamp(end - d.start, 5, ve - d.start);
+      const stuck = stickEnd(vs + (d.y - rect.top) / PPM, d.start, d.task.id, d.free);
+      d.dur = clamp(stuck.end - d.start, 5, ve - d.start);
+      showGuide(stuck.line);
       d.node.style.height = `${Math.max(d.dur * PPM - 2, 14)}px`;
       d.node.querySelector('.b-time').textContent = timeRange(d.start, d.dur);
     } else {
@@ -440,8 +521,11 @@
       d.ghost.style.transform = `translate(${d.x + 12}px, ${d.y + 12}px)`;
       d.ghost.hidden = d.over;
       d.preview.hidden = !d.over;
+      if (!d.over) showGuide(null);
       if (d.over) {
-        d.start = Math.max(vs, Math.min(vs + snap((d.y - rect.top - 12) / PPM), ve - d.dur));
+        const stuck = stickStart(vs + (d.y - rect.top - 12) / PPM, d.dur, d.task.id, d.free);
+        d.start = stuck.start;
+        showGuide(stuck.line);
         d.preview.style.top = `${(d.start - vs) * PPM}px`;
         d.preview.querySelector('.b-time').textContent = timeRange(d.start, Math.min(d.dur, DAY - d.start));
       }
@@ -461,6 +545,7 @@
   function onDragMove(e) {
     drag.x = e.clientX;
     drag.y = e.clientY;
+    drag.free = e.shiftKey;   // hold Shift to move without sticking
     if (!drag.active) {
       if (Math.hypot(drag.x - drag.startX, drag.y - drag.startY) < 4) return;
       activateDrag();
@@ -524,8 +609,7 @@
     }
     if (e.target !== lane || draft) return;
     const y = e.clientY - lane.getBoundingClientRect().top;
-    const start = clamp(view[0] + Math.floor(y / PPM / SNAP) * SNAP, view[0], DAY - SNAP);
-    startDraft(start);
+    startDraft(createStart(y, selectedDur()));
   });
 
   lane.addEventListener('keydown', (e) => {
@@ -539,7 +623,7 @@
     if (!slotEl || e.pointerType !== 'mouse') return;
     if (e.target !== lane || drag || draft) { slotEl.style.display = 'none'; return; }
     const y = e.clientY - lane.getBoundingClientRect().top;
-    const start = clamp(view[0] + Math.floor(y / PPM / SNAP) * SNAP, view[0], DAY - SNAP);
+    const start = createStart(y, selectedDur());
     const dur = Math.min(selectedDur(), DAY - start);
     slotEl.style.display = 'flex';
     slotEl.style.top = `${(start - view[0]) * PPM}px`;
